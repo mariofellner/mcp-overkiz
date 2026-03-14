@@ -16,7 +16,7 @@ from pyoverkiz.const import SUPPORTED_SERVERS
 # Overkiz configuration (get from environment variables)
 OVERKIZ_USERNAME = os.environ.get("OVERKIZ_USERNAME", "")
 OVERKIZ_PASSWORD = os.environ.get("OVERKIZ_PASSWORD", "")
-OVERKIZ_SERVER = os.environ.get("OVERKIZ_SERVER", "somfy-europe")
+OVERKIZ_SERVER = os.environ.get("OVERKIZ_SERVER", "somfy_europe")
 
 # Overkiz client and devices cache
 overkiz_client = None
@@ -29,7 +29,8 @@ SHUTTER_WIDGETS = (
     "RollerShutter", "PositionableRollerShutter",
     "UpDownRollerShutter", "StatefulRollerShutter",
     "PositionableScreen", "PositionableExteriorVenetianBlind",
-    "ExteriorVenetianBlind", "Shutter", "Blind",
+    "ExteriorVenetianBlind", "UpDownExteriorVenetianBlind",
+    "Shutter", "Blind",
 )
 
 server = Server("overkiz-mcp")
@@ -327,7 +328,13 @@ async def handle_call_tool(
         info = []
         for shutter_name, device in shutter_devices.items():
             position = await _get_fresh_state(device, "core:ClosureState")
-            pos_str = f"{position}% closed" if position is not None else "Unknown"
+            open_closed = await _get_fresh_state(device, "core:OpenClosedState")
+            if position is not None:
+                pos_str = f"{position}% closed"
+            elif open_closed is not None:
+                pos_str = str(open_closed)
+            else:
+                pos_str = f"type: {device.widget}"
             info.append(f"- {shutter_name}: {pos_str}")
         return _text("Available shutters:\n" + "\n".join(info))
 
