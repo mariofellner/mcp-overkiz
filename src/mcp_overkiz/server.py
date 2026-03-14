@@ -21,7 +21,8 @@ OVERKIZ_SERVER = os.environ.get("OVERKIZ_SERVER", "somfy_europe")
 # Overkiz client and devices cache
 overkiz_client = None
 light_devices = {}
-shutter_devices = {}  # roller shutters / blinds
+shutter_devices = {}
+scenarios = []
 
 # Widget keywords for device type detection
 LIGHT_WIDGETS = ("Light", "OnOff", "LightController")
@@ -37,7 +38,7 @@ server = Server("overkiz-mcp")
 
 
 async def initialize_overkiz_client():
-    global overkiz_client, light_devices, shutter_devices
+    global overkiz_client, light_devices, shutter_devices, scenarios
 
     if not OVERKIZ_USERNAME or not OVERKIZ_PASSWORD:
         print("Overkiz credentials not configured. Set OVERKIZ_USERNAME and OVERKIZ_PASSWORD environment variables.")
@@ -64,7 +65,12 @@ async def initialize_overkiz_client():
         if any(kw in widget for kw in SHUTTER_WIDGETS):
             shutter_devices[device.label] = device
 
-    print(f"Discovered {len(light_devices)} lights, {len(shutter_devices)} shutters")
+    try:
+        scenarios = await overkiz_client.get_scenarios()
+    except Exception:
+        scenarios = []
+
+    print(f"Discovered {len(light_devices)} lights, {len(shutter_devices)} shutters, {len(scenarios)} scenarios")
     return True
 
 
@@ -113,6 +119,12 @@ def _find_shutter(name):
         available = ", ".join(shutter_devices.keys())
         return None, _text(f"Shutter '{name}' not found. Available: {available}")
     return shutter_devices[name], None
+
+
+def _has_command(device, cmd_name):
+    if device.definition and device.definition.commands:
+        return any(c.command_name == cmd_name for c in device.definition.commands)
+    return False
 
 
 # --------------- resources ---------------
@@ -222,7 +234,7 @@ async def handle_list_tools() -> list[types.Tool]:
         tools.extend([
             types.Tool(
                 name="list-shutters",
-                description="List all roller shutters / blinds and their current position (0=open, 100=closed)",
+                description="List all roller shutters / blinds and their current state",
                 inputSchema={"type": "object", "properties": {}},
             ),
             types.Tool(
@@ -245,7 +257,7 @@ async def handle_list_tools() -> list[types.Tool]:
             ),
             types.Tool(
                 name="shutter-position",
-                description="Set a roller shutter to a specific position (0=fully open, 100=fully closed)",
+                description="Set a roller shutter to a specific position (0=fully open, 100=fully closed). Only works on positionable shutters.",
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -264,13 +276,61 @@ async def handle_list_tools() -> list[types.Tool]:
                     "required": ["name"],
                 },
             ),
+            types.Tool(
+                name="shutter-my",
+                description="Move a roller shutter to its saved favorite position (Somfy 'My' button)",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "description": "Shutter name"}},
+                    "required": ["name"],
+                },
+            ),
+            types.Tool(
+                name="shutter-tilt",
+                description="Tilt the slats/lamellae of a venetian blind up or down for light control without fully opening/closing",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Shutter name"},
+                        "direction": {"type": "string", "enum": ["up", "down"], "description": "'up' tilts slats open (more light), 'down' tilts slats closed (less light)"},
+                    },
+                    "required": ["name", "direction"],
+                },
+            ),
+            types.Tool(
+                name="shutter-identify",
+                description="Briefly jog a roller shutter so you can identify which physical shutter it is",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "description": "Shutter name"}},
+                    "required": ["name"],
+                },
+            ),
+        ])
+
+    if scenarios:
+        tools.extend([
+            types.Tool(
+                name="list-scenarios",
+                description="List all TaHoma scenarios configured in the Somfy app",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            types.Tool(
+                name="run-scenario",
+                description="Execute a TaHoma scenario by name (e.g. 'Nacht', 'Guten Morgen', 'Alle öffnen')",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "description": "Scenario name (exact match)"}},
+                    "required": ["name"],
+                },
+            ),
         ])
 
     # Always provide a list-all-devices tool for discovery
     tools.append(
         types.Tool(
             name="list-all-devices",
-            description="List ALL Overkiz devices with their widget type (useful for discovering device types)",
+            description="List ALL Overkiz devices with their widget type and available commands (useful for debugging)",
             inputSchema={"type": "object", "properties": {}},
         )
     )
@@ -288,7 +348,11 @@ async def handle_call_tool(
         devices = await overkiz_client.get_devices()
         lines = []
         for d in devices:
-            lines.append(f"- {d.label}  [widget: {d.widget}]")
+            cmds = []
+            if d.definition and d.definition.commands:
+                cmds = [c.command_name for c in d.definition.commands]
+            cmd_str = f"  commands: {cmds}" if cmds else ""
+            lines.append(f"- {d.label}  [widget: {d.widget}]{cmd_str}")
         return _text("All Overkiz devices:\n" + "\n".join(lines) if lines else "No devices found.")
 
     # ---- lights ----
@@ -329,13 +393,21 @@ async def handle_call_tool(
         for shutter_name, device in shutter_devices.items():
             position = await _get_fresh_state(device, "core:ClosureState")
             open_closed = await _get_fresh_state(device, "core:OpenClosedState")
+            has_tilt = _has_command(device, "tiltPositive")
+            has_my = _has_command(device, "my")
+            features = []
+            if has_tilt:
+                features.append("tilt")
+            if has_my:
+                features.append("my")
+            feat_str = f" [{', '.join(features)}]" if features else ""
             if position is not None:
                 pos_str = f"{position}% closed"
             elif open_closed is not None:
                 pos_str = str(open_closed)
             else:
-                pos_str = f"type: {device.widget}"
-            info.append(f"- {shutter_name}: {pos_str}")
+                pos_str = "up/down only"
+            info.append(f"- {shutter_name}: {pos_str}{feat_str}")
         return _text("Available shutters:\n" + "\n".join(info))
 
     if name == "shutter-open":
@@ -366,6 +438,8 @@ async def handle_call_tool(
         device, err = _find_shutter(shutter_name)
         if err:
             return err
+        if not _has_command(device, "setClosure"):
+            return _text(f"'{shutter_name}' is an up/down-only shutter and does not support positioning. Use shutter-open, shutter-close, or shutter-my instead.")
         try:
             await _execute_and_wait(device, [Command("setClosure", [position])])
             return _text(f"Setting '{shutter_name}' to {position}% closed")
@@ -383,6 +457,72 @@ async def handle_call_tool(
         except Exception as e:
             return _text(f"Failed to stop '{shutter_name}': {e}")
 
+    if name == "shutter-my":
+        shutter_name = (arguments or {}).get("name", "")
+        device, err = _find_shutter(shutter_name)
+        if err:
+            return err
+        if not _has_command(device, "my"):
+            return _text(f"'{shutter_name}' does not support the 'my' favorite position command.")
+        try:
+            await _execute_and_wait(device, [Command("my")])
+            return _text(f"Moving '{shutter_name}' to favorite (My) position")
+        except Exception as e:
+            return _text(f"Failed to move '{shutter_name}' to My position: {e}")
+
+    if name == "shutter-tilt":
+        shutter_name = (arguments or {}).get("name", "")
+        direction = (arguments or {}).get("direction", "up")
+        device, err = _find_shutter(shutter_name)
+        if err:
+            return err
+        cmd = "tiltPositive" if direction == "up" else "tiltNegative"
+        if not _has_command(device, cmd):
+            return _text(f"'{shutter_name}' does not support tilt commands.")
+        try:
+            await _execute_and_wait(device, [Command(cmd)])
+            return _text(f"Tilting '{shutter_name}' slats {direction}")
+        except Exception as e:
+            return _text(f"Failed to tilt '{shutter_name}': {e}")
+
+    if name == "shutter-identify":
+        shutter_name = (arguments or {}).get("name", "")
+        device, err = _find_shutter(shutter_name)
+        if err:
+            return err
+        if not _has_command(device, "identify"):
+            return _text(f"'{shutter_name}' does not support the identify command.")
+        try:
+            await _execute_and_wait(device, [Command("identify")])
+            return _text(f"Identifying '{shutter_name}' — it should jog briefly")
+        except Exception as e:
+            return _text(f"Failed to identify '{shutter_name}': {e}")
+
+    # ---- scenarios ----
+    if name == "list-scenarios":
+        if not scenarios:
+            return _text("No scenarios configured in TaHoma.")
+        info = [f"- {s.label}" for s in scenarios]
+        return _text("Available TaHoma scenarios:\n" + "\n".join(info))
+
+    if name == "run-scenario":
+        scenario_name = (arguments or {}).get("name", "")
+        if not scenarios:
+            return _text("No scenarios configured in TaHoma.")
+        match = None
+        for s in scenarios:
+            if s.label == scenario_name:
+                match = s
+                break
+        if not match:
+            available = ", ".join(s.label for s in scenarios)
+            return _text(f"Scenario '{scenario_name}' not found. Available: {available}")
+        try:
+            await overkiz_client.execute_scenario(match.oid)
+            return _text(f"Running scenario '{scenario_name}'")
+        except Exception as e:
+            return _text(f"Failed to run scenario '{scenario_name}': {e}")
+
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -396,7 +536,7 @@ async def main():
             write_stream,
             InitializationOptions(
                 server_name="overkiz-mcp",
-                server_version="0.2.0",
+                server_version="0.3.0",
                 capabilities=server.get_capabilities(
                     notification_options=NotificationOptions(),
                     experimental_capabilities={},
