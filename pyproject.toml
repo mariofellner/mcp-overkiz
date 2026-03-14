@@ -1,13 +1,16 @@
 [project]
 name = "mcp-overkiz"
-version = "0.1.2"
-description = "MCP server for controlling lights using overkiz"
+version = "0.3.0"
+description = "MCP server for Somfy roller shutters, blinds & lights via Overkiz (TaHoma/TaHoma Switch)"
 readme = "README.md"
 requires-python = ">=3.13.3"
-dependencies = [ 
+dependencies = [
     "mcp>=1.7.1",
     "pyoverkiz>=1.1.0",
 ]
+[[project.authors]]
+name = "Mario Fellner"
+
 [[project.authors]]
 name = "Eric Marchand"
 email = "eric.marchand.n7@gmail.com"
