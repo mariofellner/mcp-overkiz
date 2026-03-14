@@ -12,7 +12,7 @@ from pyoverkiz.client import OverkizClient
 from pyoverkiz.models import Command
 from pyoverkiz.enums import ExecutionState
 from pyoverkiz.const import SUPPORTED_SERVERS
- 
+
 # Overkiz configuration (get from environment variables)
 OVERKIZ_USERNAME = os.environ.get("OVERKIZ_USERNAME", "")
 OVERKIZ_PASSWORD = os.environ.get("OVERKIZ_PASSWORD", "")
@@ -20,156 +20,189 @@ OVERKIZ_SERVER = os.environ.get("OVERKIZ_SERVER", "somfy-europe")
 
 # Overkiz client and devices cache
 overkiz_client = None
-light_devices = {}  # Will store device_name -> device mappings
+light_devices = {}
+shutter_devices = {}  # roller shutters / blinds
+
+# Widget keywords for device type detection
+LIGHT_WIDGETS = ("Light", "OnOff", "LightController")
+SHUTTER_WIDGETS = (
+    "RollerShutter", "PositionableRollerShutter",
+    "UpDownRollerShutter", "StatefulRollerShutter",
+    "PositionableScreen", "PositionableExteriorVenetianBlind",
+    "ExteriorVenetianBlind", "Shutter", "Blind",
+)
 
 server = Server("overkiz-mcp")
 
-# Function to initialize the Overkiz client
+
 async def initialize_overkiz_client():
-    global overkiz_client, light_devices
-    
+    global overkiz_client, light_devices, shutter_devices
+
     if not OVERKIZ_USERNAME or not OVERKIZ_PASSWORD:
         print("Overkiz credentials not configured. Set OVERKIZ_USERNAME and OVERKIZ_PASSWORD environment variables.")
         return False
-  
+
     overkiz_server = SUPPORTED_SERVERS.get(OVERKIZ_SERVER)
     if not overkiz_server:
         print("Overkiz server not configured. Set OVERKIZ_SERVER environment variable.")
         return False
-    
-    overkiz_client = OverkizClient(username=OVERKIZ_USERNAME, password=OVERKIZ_PASSWORD, server=overkiz_server)
+
+    overkiz_client = OverkizClient(
+        username=OVERKIZ_USERNAME,
+        password=OVERKIZ_PASSWORD,
+        server=overkiz_server,
+    )
     await overkiz_client.login()
-    
-    # Get all devices
+
     devices = await overkiz_client.get_devices()
-    
-    # Filter for light devices and build a map with friendly names
+
     for device in devices:
-        if "Light" in device.widget or "OnOff" in device.widget or "LightController" in device.widget:
+        widget = device.widget or ""
+        if any(kw in widget for kw in LIGHT_WIDGETS):
             light_devices[device.label] = device
-            
+        if any(kw in widget for kw in SHUTTER_WIDGETS):
+            shutter_devices[device.label] = device
+
+    print(f"Discovered {len(light_devices)} lights, {len(shutter_devices)} shutters")
     return True
- 
+
+
+# --------------- helpers ---------------
+
+def _get_state_value(device, state_name):
+    try:
+        for s in device.states:
+            if s.name == state_name:
+                return s.value
+    except Exception:
+        pass
+    return None
+
+
+async def _get_fresh_state(device, state_name):
+    try:
+        states = await overkiz_client.get_state(device.device_url)
+        for s in states:
+            if s.name == state_name:
+                return s.value
+    except Exception:
+        pass
+    return None
+
+
+async def _execute_and_wait(device, commands):
+    execution_id = await overkiz_client.execute_commands(
+        device.device_url, commands
+    )
+    current = await overkiz_client.get_current_execution(execution_id)
+    while current and current.state != ExecutionState.COMPLETED:
+        await asyncio.sleep(1)
+        current = await overkiz_client.get_current_execution(execution_id)
+    await server.request_context.session.send_resource_list_changed()
+
+
+def _text(msg):
+    return [types.TextContent(type="text", text=msg)]
+
+
+def _find_shutter(name):
+    if not shutter_devices:
+        return None, _text("No shutter devices available.")
+    if name not in shutter_devices:
+        available = ", ".join(shutter_devices.keys())
+        return None, _text(f"Shutter '{name}' not found. Available: {available}")
+    return shutter_devices[name], None
+
+
+# --------------- resources ---------------
 
 @server.list_resources()
 async def handle_list_resources() -> list[types.Resource]:
-    """
-    List available Overkiz light devices.
-    Each light is exposed as a resource with a custom light:// URI scheme.
-    """
     resources = []
-    
-    # Add light resources if client is initialized
-    if light_devices:
-        for light_name, device in light_devices.items():
-            state = "Unknown"
-            try:
-                # Try to get current state if possible
-                for state_obj in device.states:
-                    if state_obj.name == "core:OnOffState":
-                        state = "On" if state_obj.value else "Off"
-                        break
-            except:
-                pass
-                
-            # URL encode the light name to handle special characters in URIs
-            encoded_light_name = urllib.parse.quote(light_name)
-                
-            resources.append(
-                types.Resource(
-                    uri=AnyUrl(f"light://{encoded_light_name}"),
-                    name=f"Light: {light_name}",
-                    description=f"Overkiz light device: {light_name} (Status: {state})",
-                    mimeType="application/json",
-                )
+
+    for light_name, device in light_devices.items():
+        state = _get_state_value(device, "core:OnOffState")
+        state_str = ("On" if state else "Off") if state is not None else "Unknown"
+        encoded = urllib.parse.quote(light_name)
+        resources.append(
+            types.Resource(
+                uri=AnyUrl(f"light://{encoded}"),
+                name=f"Light: {light_name}",
+                description=f"Overkiz light: {light_name} ({state_str})",
+                mimeType="application/json",
             )
-    
+        )
+
+    for shutter_name, device in shutter_devices.items():
+        position = _get_state_value(device, "core:ClosureState")
+        pos_str = f"{position}% closed" if position is not None else "Unknown"
+        encoded = urllib.parse.quote(shutter_name)
+        resources.append(
+            types.Resource(
+                uri=AnyUrl(f"shutter://{encoded}"),
+                name=f"Shutter: {shutter_name}",
+                description=f"Overkiz shutter: {shutter_name} ({pos_str})",
+                mimeType="application/json",
+            )
+        )
+
     return resources
+
 
 @server.read_resource()
 async def handle_read_resource(uri: AnyUrl) -> str:
-    """
-    Read light device info by its URI.
-    The light name is extracted from the URI host component.
-    """
-    if uri.scheme == "light":
-        # Extract and URL decode the light name
-        encoded_light_name = str(uri).replace("light://", "")
-        light_name = urllib.parse.unquote(encoded_light_name)
-        
+    uri_str = str(uri)
+
+    if uri_str.startswith("light://"):
+        light_name = urllib.parse.unquote(uri_str.replace("light://", ""))
         if light_name not in light_devices:
             raise ValueError(f"Light not found: {light_name}")
-            
-        device = light_devices[light_name]
-        state = "Unknown"
-        
-        try:
-            # Get the latest device state
-            for state_obj in device.states:
-                if state_obj.name == "core:OnOffState":
-                    state = "On" if state_obj.value else "Off"
-                    break
-        except:
-            pass
-            
-        return f"{{\"name\": \"{light_name}\", \"state\": \"{state}\"}}"
-    
-    raise ValueError(f"Unsupported URI scheme: {uri.scheme}")
+        state = _get_state_value(light_devices[light_name], "core:OnOffState")
+        state_str = ("On" if state else "Off") if state is not None else "Unknown"
+        return f'{{"name": "{light_name}", "state": "{state_str}"}}'
+
+    if uri_str.startswith("shutter://"):
+        shutter_name = urllib.parse.unquote(uri_str.replace("shutter://", ""))
+        if shutter_name not in shutter_devices:
+            raise ValueError(f"Shutter not found: {shutter_name}")
+        position = _get_state_value(shutter_devices[shutter_name], "core:ClosureState")
+        pos_str = str(position) if position is not None else "Unknown"
+        return f'{{"name": "{shutter_name}", "position": "{pos_str}"}}'
+
+    raise ValueError(f"Unsupported URI scheme: {uri}")
+
 
 @server.list_prompts()
 async def handle_list_prompts() -> list[types.Prompt]:
-    """
-    List available prompts.
-    """
     return []
+
 
 @server.get_prompt()
 async def handle_get_prompt(
     name: str, arguments: dict[str, str] | None
 ) -> types.GetPromptResult:
-    """
-    Generate a prompt by combining arguments with server state.
-    """
     raise ValueError(f"Unknown prompt: {name}")
+
+
+# --------------- tools ---------------
 
 @server.list_tools()
 async def handle_list_tools() -> list[types.Tool]:
-    """
-    List available tools.
-    Each tool specifies its arguments using JSON Schema validation.
-    """
     tools = []
-    
-    # Add light control tools if client is initialized
+
     if light_devices:
         tools.extend([
             types.Tool(
                 name="list-lights",
                 description="List all available lights and their current status",
-                inputSchema={
-                    "type": "object",
-                    "properties": {},
-                },
-            ),
-            types.Tool(
-                name="light-status",
-                description="Get the status of a specific light by name",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "The name of the light to check status"},
-                    },
-                    "required": ["name"],
-                },
+                inputSchema={"type": "object", "properties": {}},
             ),
             types.Tool(
                 name="light-on",
                 description="Turn on a light by name",
                 inputSchema={
                     "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "The name of the light to turn on"},
-                    },
+                    "properties": {"name": {"type": "string", "description": "Light name"}},
                     "required": ["name"],
                 },
             ),
@@ -178,232 +211,185 @@ async def handle_list_tools() -> list[types.Tool]:
                 description="Turn off a light by name",
                 inputSchema={
                     "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "The name of the light to turn off"},
-                    },
+                    "properties": {"name": {"type": "string", "description": "Light name"}},
                     "required": ["name"],
                 },
-            )
+            ),
         ])
-    
+
+    if shutter_devices:
+        tools.extend([
+            types.Tool(
+                name="list-shutters",
+                description="List all roller shutters / blinds and their current position (0=open, 100=closed)",
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            types.Tool(
+                name="shutter-open",
+                description="Fully open a roller shutter by name",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "description": "Shutter name"}},
+                    "required": ["name"],
+                },
+            ),
+            types.Tool(
+                name="shutter-close",
+                description="Fully close a roller shutter by name",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "description": "Shutter name"}},
+                    "required": ["name"],
+                },
+            ),
+            types.Tool(
+                name="shutter-position",
+                description="Set a roller shutter to a specific position (0=fully open, 100=fully closed)",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Shutter name"},
+                        "position": {"type": "integer", "description": "Target position 0-100 (0=open, 100=closed)", "minimum": 0, "maximum": 100},
+                    },
+                    "required": ["name", "position"],
+                },
+            ),
+            types.Tool(
+                name="shutter-stop",
+                description="Stop a roller shutter that is currently moving",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "description": "Shutter name"}},
+                    "required": ["name"],
+                },
+            ),
+        ])
+
+    # Always provide a list-all-devices tool for discovery
+    tools.append(
+        types.Tool(
+            name="list-all-devices",
+            description="List ALL Overkiz devices with their widget type (useful for discovering device types)",
+            inputSchema={"type": "object", "properties": {}},
+        )
+    )
+
     return tools
+
 
 @server.call_tool()
 async def handle_call_tool(
     name: str, arguments: dict | None
 ) -> list[types.TextContent | types.ImageContent | types.EmbeddedResource]:
-    """
-    Handle tool execution requests.
-    Tools can modify server state and notify clients of changes.
-    """
+
+    # ---- list all devices (debug/discovery) ----
+    if name == "list-all-devices":
+        devices = await overkiz_client.get_devices()
+        lines = []
+        for d in devices:
+            lines.append(f"- {d.label}  [widget: {d.widget}]")
+        return _text("All Overkiz devices:\n" + "\n".join(lines) if lines else "No devices found.")
+
+    # ---- lights ----
     if name == "list-lights":
         if not light_devices:
-            return [
-                types.TextContent(
-                    type="text",
-                    text="No light devices available. Make sure the Overkiz client is properly initialized.",
-                )
-            ]
-        
-        # Get the latest status for all lights
-        light_info = []
+            return _text("No light devices available.")
+        info = []
         for light_name, device in light_devices.items():
-            try:
-                # Get the latest device state
-                states = await overkiz_client.get_state(device.device_url)
-                # Find the on/off state
-                state = "Unknown"
-                for state_obj in states:
-                    if state_obj.name == "core:OnOffState":
-                        state = state_obj.value
-                        break
-                        
-                light_info.append(f"- {light_name}: {state}")
-            except Exception:
-                light_info.append(f"- {light_name}: Status unavailable")
-        
-        return [
-            types.TextContent(
-                type="text",
-                text="Available lights:\n" + "\n".join(light_info),
-            )
-        ]
-    
-    elif name == "light-status":
-        if not arguments:
-            raise ValueError("Missing arguments")
-            
-        light_name = arguments.get("name")
-        if not light_name:
-            raise ValueError("Missing light name")
-            
-        if not light_devices:
-            return [
-                types.TextContent(
-                    type="text",
-                    text="No light devices available. Make sure the Overkiz client is properly initialized.",
-                )
-            ]
-            
+            state = await _get_fresh_state(device, "core:OnOffState")
+            info.append(f"- {light_name}: {state if state is not None else 'Unknown'}")
+        return _text("Available lights:\n" + "\n".join(info))
+
+    if name == "light-on":
+        light_name = (arguments or {}).get("name", "")
         if light_name not in light_devices:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"Light '{light_name}' not found. Available lights: {', '.join(light_devices.keys())}",
-                )
-            ]
-            
-        # Get the status of the light
-        device = light_devices[light_name]
+            return _text(f"Light '{light_name}' not found. Available: {', '.join(light_devices.keys())}")
         try:
-            # Refresh device status
-            states = await overkiz_client.get_state(device.device_url)
-            # Get the current state
-            state = "Unknown"
-            for state_obj in states:
-                if state_obj.name == "core:OnOffState":
-                    state = state_obj.value
-                    break
-                    
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"Light '{light_name}' is currently {state}",
-                )
-            ]
+            await _execute_and_wait(light_devices[light_name], [Command("on")])
+            return _text(f"Turned on '{light_name}'")
         except Exception as e:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"Failed to get status for light '{light_name}': {str(e)}",
-                )
-            ]
-    
-    elif name == "light-on":
-        if not arguments:
-            raise ValueError("Missing arguments")
-            
-        light_name = arguments.get("name")
-        if not light_name:
-            raise ValueError("Missing light name")
-            
-        if not light_devices:
-            return [
-                types.TextContent(
-                    type="text",
-                    text="No light devices available. Make sure the Overkiz client is properly initialized.",
-                )
-            ]
-            
+            return _text(f"Failed to turn on '{light_name}': {e}")
+
+    if name == "light-off":
+        light_name = (arguments or {}).get("name", "")
         if light_name not in light_devices:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"Light '{light_name}' not found. Available lights: {', '.join(light_devices.keys())}",
-                )
-            ]
-            
-        # Turn on the light
-        device = light_devices[light_name]
+            return _text(f"Light '{light_name}' not found. Available: {', '.join(light_devices.keys())}")
         try:
-            # Create ON command
-            command = Command("on")
-            execution_id = await overkiz_client.execute_commands(device.device_url, [command])
-            
-            # Wait for execution to complete
-            current_execution = await overkiz_client.get_current_execution(execution_id)
-            while current_execution and current_execution.state != ExecutionState.COMPLETED:
-                await asyncio.sleep(1)
-                current_execution = await overkiz_client.get_current_execution(execution_id)
-                
-            # Notify clients that resources have changed
-            await server.request_context.session.send_resource_list_changed()
-                
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"Successfully turned on light '{light_name}'",
-                )
-            ]
+            await _execute_and_wait(light_devices[light_name], [Command("off")])
+            return _text(f"Turned off '{light_name}'")
         except Exception as e:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"Failed to turn on light '{light_name}': {str(e)}",
-                )
-            ]
-    
-    elif name == "light-off":
-        if not arguments:
-            raise ValueError("Missing arguments")
-            
-        light_name = arguments.get("name")
-        if not light_name:
-            raise ValueError("Missing light name")
-            
-        if not light_devices:
-            return [
-                types.TextContent(
-                    type="text",
-                    text="No light devices available. Make sure the Overkiz client is properly initialized.",
-                )
-            ]
-            
-        if light_name not in light_devices:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"Light '{light_name}' not found. Available lights: {', '.join(light_devices.keys())}",
-                )
-            ]
-            
-        # Turn off the light
-        device = light_devices[light_name]
+            return _text(f"Failed to turn off '{light_name}': {e}")
+
+    # ---- shutters ----
+    if name == "list-shutters":
+        if not shutter_devices:
+            return _text("No shutter devices available.")
+        info = []
+        for shutter_name, device in shutter_devices.items():
+            position = await _get_fresh_state(device, "core:ClosureState")
+            pos_str = f"{position}% closed" if position is not None else "Unknown"
+            info.append(f"- {shutter_name}: {pos_str}")
+        return _text("Available shutters:\n" + "\n".join(info))
+
+    if name == "shutter-open":
+        shutter_name = (arguments or {}).get("name", "")
+        device, err = _find_shutter(shutter_name)
+        if err:
+            return err
         try:
-            # Create OFF command
-            command = Command("off")
-            execution_id = await overkiz_client.execute_commands(device.device_url, [command])
-            
-            # Wait for execution to complete
-            current_execution = await overkiz_client.get_current_execution(execution_id)
-            while current_execution and current_execution.state != ExecutionState.COMPLETED:
-                await asyncio.sleep(1)
-                current_execution = await overkiz_client.get_current_execution(execution_id)
-                
-            # Notify clients that resources have changed
-            await server.request_context.session.send_resource_list_changed()
-                
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"Successfully turned off light '{light_name}'",
-                )
-            ]
+            await _execute_and_wait(device, [Command("open")])
+            return _text(f"Opening '{shutter_name}'")
         except Exception as e:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f"Failed to turn off light '{light_name}': {str(e)}",
-                )
-            ]
-    
-    else:
-        raise ValueError(f"Unknown tool: {name}")
+            return _text(f"Failed to open '{shutter_name}': {e}")
+
+    if name == "shutter-close":
+        shutter_name = (arguments or {}).get("name", "")
+        device, err = _find_shutter(shutter_name)
+        if err:
+            return err
+        try:
+            await _execute_and_wait(device, [Command("close")])
+            return _text(f"Closing '{shutter_name}'")
+        except Exception as e:
+            return _text(f"Failed to close '{shutter_name}': {e}")
+
+    if name == "shutter-position":
+        shutter_name = (arguments or {}).get("name", "")
+        position = (arguments or {}).get("position", 0)
+        device, err = _find_shutter(shutter_name)
+        if err:
+            return err
+        try:
+            await _execute_and_wait(device, [Command("setClosure", [position])])
+            return _text(f"Setting '{shutter_name}' to {position}% closed")
+        except Exception as e:
+            return _text(f"Failed to set position for '{shutter_name}': {e}")
+
+    if name == "shutter-stop":
+        shutter_name = (arguments or {}).get("name", "")
+        device, err = _find_shutter(shutter_name)
+        if err:
+            return err
+        try:
+            await _execute_and_wait(device, [Command("stop")])
+            return _text(f"Stopped '{shutter_name}'")
+        except Exception as e:
+            return _text(f"Failed to stop '{shutter_name}': {e}")
+
+    raise ValueError(f"Unknown tool: {name}")
+
 
 async def main():
-    # Initialize Overkiz client before starting the server
     if not await initialize_overkiz_client():
         return
-        
-    # Run the server using stdin/stdout streams
-    async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
 
+    async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,
             write_stream,
             InitializationOptions(
                 server_name="overkiz-mcp",
-                server_version="0.1.2",
+                server_version="0.2.0",
                 capabilities=server.get_capabilities(
                     notification_options=NotificationOptions(),
                     experimental_capabilities={},
