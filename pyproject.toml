@@ -5,7 +5,7 @@ description = "MCP server for Somfy roller shutters, blinds & lights via Overkiz
 readme = "README.md"
 requires-python = ">=3.13.3"
 dependencies = [
-    "mcp>=1.7.1",
+    "mcp>=1.28.1",
     "pyoverkiz>=1.1.0",
 ]
 [[project.authors]]
